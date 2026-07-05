@@ -51,7 +51,13 @@ def koneksi_client():
     return gspread.authorize(creds)
 
 def spreadsheet():
-    return koneksi_client().open_by_key(SHEET_ID)
+    try:
+        return koneksi_client().open_by_key(SHEET_ID)
+    except Exception as e:
+        import streamlit as st
+        st.error(f"GAGAL MENGAKSES SPREADSHEET! Detail Error: {e}")
+        st.info("Pastikan email Service Account sudah di-Share ke Google Sheet sebagai Editor.")
+        st.stop()
 
 def sheet_by_name(name, headers):
     sh = spreadsheet()
