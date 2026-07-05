@@ -71,6 +71,7 @@ def sheet_by_name(name, headers):
 def main_sheet():
     return spreadsheet().sheet1
 
+@st.cache_data(ttl=60)
 def load_main():
     ws = main_sheet()
     df = pd.DataFrame(ws.get_all_records())
@@ -95,6 +96,74 @@ def save_main(df):
     ws = main_sheet()
     ws.clear()
     ws.update([KOLOM] + df[KOLOM].astype(str).values.tolist())
+    st.cache_data.clear()
+
+@st.cache_data(ttl=60)
+def load_table(name, headers, money_col=None):
+    ws = sheet_by_name(name, headers)
+    values = ws.get_all_values()
+    header_index = None
+
+    for i, row in enumerate(values):
+        clean = [str(x).strip().upper() for x in row]
+        if all(h.upper() in clean for h in headers):
+            header_index = i
+            break
+
+    if header_index is None:
+        ws.clear()
+        ws.update([headers])
+        return pd.DataFrame(columns=headers)
+
+    header_row = [str(x).strip() for x in values[header_index]]
+    data_rows = values[header_index + 1:]
+    data_rows = [r for r in data_rows if any(str(x).strip() for x in r)]
+
+    if not data_rows:
+        df = pd.DataFrame(columns=headers)
+    else:
+        max_len = len(header_row)
+        fixed_rows = []
+        for r in data_rows:
+            r = r + [""] * (max_len - len(r))
+            fixed_rows.append(r[:max_len])
+        df = pd.DataFrame(fixed_rows, columns=header_row)
+
+    for c in headers:
+        if c not in df.columns:
+            df[c] = ""
+
+    if money_col:
+        df[money_col] = pd.to_numeric(df[money_col], errors="coerce").fillna(0).astype(int)
+
+    return df[headers]
+
+def save_table(name, headers, df):
+    ws = sheet_by_name(name, headers)
+    ws.clear()
+    ws.update([headers] + df[headers].astype(str).values.tolist())
+    st.cache_data.clear()
+
+def tambah_log(jenis, nama, no, status, ket):
+    try:
+        df = load_table("LOG_NOTIFIKASI", LOG_KOLOM)
+        row = pd.DataFrame([{"WAKTU":waktu_wib().strftime("%Y-%m-%d %H:%M:%S"),"JENIS":jenis,"NAMA":nama,"NO WA":no,"STATUS":status,"KETERANGAN":str(ket)[:400]}])
+        save_table("LOG_NOTIFIKASI", LOG_KOLOM, pd.concat([df,row], ignore_index=True))
+    except Exception as e:
+        print("log error", e)
+
+@st.cache_data(ttl=60)
+def load_log(): return load_table("LOG_NOTIFIKASI", LOG_KOLOM)
+
+@st.cache_data(ttl=60)
+def load_voucher(): return load_table("PEMASUKAN_VOUCHER", VOUCHER_KOLOM, "TOTAL SETOR")
+
+def save_voucher(df): save_table("PEMASUKAN_VOUCHER", VOUCHER_KOLOM, df)
+
+@st.cache_data(ttl=60)
+def load_pengeluaran(): return load_table("PENGELUARAN", PENGELUARAN_KOLOM, "JUMLAH")
+
+def save_pengeluaran(df): save_table("PENGELUARAN", PENGELUARAN_KOLOM, df)
 
 def load_table(name, headers, money_col=None):
     ws = sheet_by_name(name, headers)
