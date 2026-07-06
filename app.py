@@ -573,14 +573,22 @@ elif menu == "💳 Pembayaran Masuk":
         cat=st.text_area("Catatan Pembayaran", value=str(df.loc[idx,"CATATAN"]))
         st.write("Tagihan:", rupiah(df.loc[idx,"HARGA"]))
         if st.button("✅ KONFIRMASI LUNAS"):
+            # Update data di memori dulu
             if not df.at[idx,"NO INVOICE"]: df.at[idx,"NO INVOICE"]=buat_invoice_no(df.loc[idx])
             df.at[idx,"STATUS"]="Lunas"; df.at[idx,"STATUS AKUN"]="Aktif"; df.at[idx,"TANGGAL BAYAR"]=str(hari_ini); df.at[idx,"METODE BAYAR"]=metode; df.at[idx,"CATATAN"]=cat
-            save_main(df)
+            
+            # Kirim notifikasi dulu (WA & Telegram)
             try:
-                h=kirim_fonnte(rapikan_wa(df.loc[idx,"NO WA"]), pesan_lunas(df.loc[idx])); tambah_log("KONFIRMASI_LUNAS", df.loc[idx,"NAMA"], df.loc[idx,"NO WA"], "SUKSES" if h.status_code==200 else "GAGAL", h.text)
-            except Exception as e: tambah_log("KONFIRMASI_LUNAS", df.loc[idx,"NAMA"], df.loc[idx,"NO WA"], "GAGAL", str(e))
-            st.success("Status lunas disimpan."); st.rerun()
-
+                pesan = pesan_lunas(df.loc[idx])
+                h = kirim_fonnte(rapikan_wa(df.loc[idx,"NO WA"]), pesan)
+                tambah_log("KONFIRMASI_LUNAS", df.loc[idx,"NAMA"], df.loc[idx,"NO WA"], "SUKSES" if h.status_code==200 else "GAGAL", h.text)
+                kirim_telegram(f"✅ LUNAS: {df.loc[idx]['NAMA']} - {rupiah(df.loc[idx]['HARGA'])}")
+            except Exception as e: 
+                tambah_log("KONFIRMASI_LUNAS", df.loc[idx,"NAMA"], df.loc[idx,"NO WA"], "GAGAL", str(e))
+            
+            # Baru simpan ke Google Sheets
+            save_main(df)
+            st.success("Status lunas disimpan & notifikasi dikirim."); st.rerun()
 elif menu == "✅ Sudah Bayar":
     st.subheader("✅ Pelanggan Sudah Bayar")
     lunas_df=df[df["STATUS"]=="Lunas"]
