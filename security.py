@@ -1,8 +1,8 @@
 import re
 from hashlib import sha256
-from hmac import compare_digest
+from hmac import compare_digest, digest
+from secrets import token_bytes
 
-from admin_account_store import Account, AccountStoreError, FirestoreAccountStore
 from time import monotonic
 from threading import Lock
 
@@ -36,155 +36,47 @@ def verify(password, digest):
         return False
 
 
-def account_store():
-    project = secret("ADMIN_ACCOUNT_FIRESTORE_PROJECT")
-    return FirestoreAccountStore(project) if project else None
+@st.cache_resource
+def session_key():
+    return token_bytes(32)
 
 
-def initial_account():
-    name = secret("ADMIN_USERNAME", "admin")
-    digest = secret("ADMIN_PASSWORD_HASH")
-    if not name or not configured_hash(digest):
+def admin_credentials():
+    username = secret("ADMIN_USERNAME")
+    password = secret("ADMIN_PASSWORD")
+    if not isinstance(username, str) or not username.strip():
         return None
-    revision = sha256(f"{name}:{digest}".encode()).hexdigest()
-    return Account(name, digest, revision)
+    if not isinstance(password, str) or not password.strip():
+        return None
+    return username.encode("utf-8"), password.encode("utf-8")
 
 
-def current_account():
-    store = account_store()
-    if store is None:
-        return initial_account()
-    account = store.read()
-    if account is None and secret("ADMIN_ACCOUNT_BOOTSTRAP", False) is True:
-        initial = initial_account()
-        if initial is not None:
-            store.write(initial.username, initial.digest)
-            account = store.read()
-    if account is not None and (not account.username or not configured_hash(account.digest)):
-        raise AccountStoreError("Invalid administrator record")
-    return account
+def admin_revision(credentials):
+    name, password = credentials
+    # The length prefix prevents ambiguous username/password boundaries.
+    message = len(name).to_bytes(8, "big") + name + password
+    return digest(session_key(), message, sha256)
 
 
-def valid_admin_session(account):
-    session = st.session_state.get("auth_admin")
-    return bool(account and session and session.get("revision") == account.revision
-                and session.get("identity") == account.username)
-
-
-def revoke_if_changed():
-    if identity("admin") is None:
-        return
-    try:
-        valid = valid_admin_session(current_account())
-    except AccountStoreError:
-        valid = False
-    if not valid:
-        st.session_state.clear()
-        st.session_state["admin_login_notice"] = True
-        st.rerun()
-
-
-def check_admin_login(account, username, password):
-    matches_password = verify(password, account.digest)
-    return matches_password and compare_digest(username.encode(), account.username.encode())
-
-
-password_strength = st.components.v2.component(
-    "isp_admin_password_strength",
-    html='<div class="strength"><progress aria-label="Kekuatan password" max="3" value="0"></progress>'
-         '<span aria-live="polite">Kekuatan password: Belum diisi</span></div>',
-    css="""
-    .strength {display:grid;gap:.35rem;color:#a6b7ca;font-size:.8rem}
-    progress {width:100%;height:.5rem;accent-color:#42cfe9}
-    """,
-    js="""
-    export default function ({ parentElement }) {
-        const meter = parentElement.querySelector("progress");
-        const label = parentElement.querySelector("span");
-        const doc = parentElement.ownerDocument;
-        const selector = ".st-key-admin_new_password input";
-        function update() {
-            const value = doc.querySelector(selector)?.value ?? "";
-            const diversity = [/[a-z]/, /[A-Z]/, /[0-9]/, /[^A-Za-z0-9]/]
-                .filter(pattern => pattern.test(value)).length;
-            const size = [...value].length;
-            const score = size >= 16 && diversity >= 3 ? 3 : size >= 12 ? 2 : size ? 1 : 0;
-            meter.value = score;
-            label.textContent = "Kekuatan password: " + ["Belum diisi", "Lemah", "Sedang", "Kuat"][score];
-        }
-        const onInput = event => {
-            if (event.target.matches?.(selector)) update();
-        };
-        doc.addEventListener("input", onInput);
-        update();
-        return () => doc.removeEventListener("input", onInput);
-    }
-    """,
-)
-
-
-def account_settings():
-    require_admin()
-    st.subheader("Pengaturan Akun Admin")
-    try:
-        store = account_store()
-        account = current_account()
-    except AccountStoreError:
-        st.error("Penyimpanan akun sedang tidak dapat diakses.")
-        return
-    if store is None:
-        st.info("Penyimpanan akun permanen belum diaktifkan. Hubungi pemilik deployment untuk konfigurasi awal Firestore.")
-        return
-    if not valid_admin_session(account):
-        logout()
-    with st.container(border=True, key="pengaturan-akun"):
-        st.caption("Konfirmasi dengan password lama. Setelah disimpan, semua sesi Admin harus login ulang.")
-        with st.form("admin_account_preferences", clear_on_submit=True):
-            username = st.text_input("Username Baru", value=account.username, max_chars=32)
-            previous = st.text_input("Password Lama", type="password", max_chars=72)
-            new = st.text_input("Password Baru", type="password", max_chars=72, key="admin_new_password",
-                                help="Minimal 12 karakter dan maksimal 72 byte. Biarkan kosong untuk hanya mengganti username.")
-            confirm = st.text_input("Konfirmasi Password Baru", type="password", max_chars=72)
-            password_strength(key="admin_strength")
-            save = st.form_submit_button("Simpan Perubahan", type="primary")
-        if not save:
-            return
-        username = username.strip()
-        if not re.fullmatch(r"[A-Za-z0-9_.-]{3,32}", username):
-            st.error("Username harus 3Ã¢â‚¬â€œ32 karakter. Gunakan huruf, angka, titik, garis bawah, atau tanda hubung.")
-            return
-        if new != confirm or (new and (len(new) < 12 or len(new.encode()) > 72)):
-            st.error("Password baru dan konfirmasi harus sama, minimal 12 karakter dan maksimal 72 byte.")
-            return
-        if not new and username == account.username:
-            st.info("Belum ada perubahan.")
-            return
-        if not admin_attempt(lambda _user, password: verify(password, account.digest),
-                             account.username, previous, monotonic()):
-            st.error("Password lama salah atau percobaan sedang dibatasi.")
-            return
-        if new and compare_digest(previous.encode(), new.encode()):
-            st.error("Gunakan password yang berbeda dari password lama.")
-            return
-        digest = bcrypt.hashpw(new.encode(), bcrypt.gensalt(rounds=12)).decode() if new else account.digest
-        try:
-            if not store.write(username, digest, previous=account):
-                st.error("Akun sudah berubah dari sesi lain. Muat ulang dan masuk kembali.")
-                return
-        except AccountStoreError:
-            st.error("Perubahan belum dapat dikonfirmasi. Muat ulang dan periksa akun sebelum mencoba lagi.")
-            return
-        st.session_state.clear()
-        st.session_state["admin_login_notice"] = True
-        st.rerun()
+def check_admin_login(credentials, username, password):
+    expected_name, expected_password = credentials
+    name_matches = compare_digest(username.encode("utf-8"), expected_name)
+    password_matches = compare_digest(password.encode("utf-8"), expected_password)
+    return name_matches and password_matches
 
 
 def identity(role):
     session = st.session_state.get(f"auth_{role}")
-    if session and monotonic() - session["seen"] < TIMEOUT:
-        return session["identity"]
-    st.session_state.pop(f"auth_{role}", None)
-    return None
+    if not session or monotonic() - session["seen"] >= TIMEOUT:
+        return None
+    if role == "admin":
+        credentials = admin_credentials()
+        revision = session.get("revision")
+        if not credentials or not isinstance(revision, bytes):
+            return None
+        if not compare_digest(revision, admin_revision(credentials)):
+            return None
+    return session["identity"]
 
 
 def require_admin():
@@ -226,7 +118,7 @@ def login(role, check, revision=None):
         return
     with st.form(f"login_{role}", clear_on_submit=True):
         user = st.text_input("Username" if role == "admin" else "Nomor WhatsApp")
-        password = st.text_input("Password", type="password", max_chars=72)
+        password = st.text_input("Password", type="password", max_chars=72 if role == "portal" else None)
         submit = st.form_submit_button("Masuk", type="primary")
     if not submit:
         return

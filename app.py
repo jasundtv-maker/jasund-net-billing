@@ -2,8 +2,8 @@ from html import escape
 from pathlib import Path
 from time import monotonic
 import altair as alt
-from security import (AccountStoreError, account_settings, check_admin_login, current_account,
-                      identity, login, logout, require_admin, revoke_if_changed, secret, verify)
+from security import (admin_credentials, admin_revision, check_admin_login, identity,
+                      login, logout, require_admin, secret, verify)
 from isp_packages import manage_packages, package_card, package_price, read_packages
 import streamlit as st
 import pandas as pd
@@ -420,14 +420,20 @@ groups = {
     "Sistem": ["⚙️ Status Sistem"],
 }
 
-@st.fragment(run_every="15s")
-def session_watch():
+def clear_expired_sessions():
     for role in ("admin", "portal"):
         if f"auth_{role}" in st.session_state and identity(role) is None:
-            logout()
-    revoke_if_changed()
+            st.session_state.clear()
+            st.session_state["admin_login_notice" if role == "admin" else "portal_login_notice"] = True
+            st.rerun()
 
 
+@st.fragment(run_every="15s")
+def session_watch():
+    clear_expired_sessions()
+
+
+clear_expired_sessions()
 if identity("admin") or identity("portal"):
     session_watch()
 
@@ -443,6 +449,8 @@ else:
     if st.session_state.pop("admin_login_notice", False):
         st.session_state["menu_public"] = "Login Admin"
         st.sidebar.info("Sesi Admin sudah berakhir. Silakan login kembali.")
+    if st.session_state.pop("portal_login_notice", False):
+        st.session_state["menu_public"] = "🌐 Portal Pelanggan"
     menu = st.sidebar.radio("Menu Publik", public_menu, key="menu_public")
 
 hero()
@@ -454,16 +462,12 @@ if menu == "🌐 Portal Pelanggan":
     st.stop()
 if menu == "Login Admin":
     st.subheader("Login Admin")
-    try:
-        account = current_account()
-    except AccountStoreError:
-        st.error("Penyimpanan akun Admin sedang tidak dapat diakses.")
+    credentials = admin_credentials()
+    if credentials:
+        login("admin", lambda user, password: check_admin_login(credentials, user, password),
+              revision=admin_revision(credentials))
     else:
-        if account:
-            login("admin", lambda user, password: check_admin_login(account, user, password),
-                  revision=account.revision)
-        else:
-            st.info("Login Admin belum dikonfigurasi.")
+        st.info("Login Admin belum dikonfigurasi. Isi ADMIN_USERNAME dan ADMIN_PASSWORD di Streamlit Secrets.")
     st.stop()
 
 require_admin()
@@ -472,7 +476,10 @@ if menu == "Pengaturan Paket Internet":
     manage_packages(spreadsheet(), waktu_wib(), rupiah)
     st.stop()
 if menu == "Pengaturan Akun Admin":
-    account_settings()
+    st.subheader("Pengaturan Akun Admin")
+    st.write("Ubah username dan password melalui Streamlit Community Cloud, di App settings → Secrets.")
+    st.code('ADMIN_USERNAME = "admin"\nADMIN_PASSWORD = "PasswordPilihanSaya"', language="toml")
+    st.caption("Setelah perubahan diterapkan, semua sesi Admin lama berakhir.")
     st.stop()
 
 # LOAD DATA
