@@ -2,7 +2,8 @@ from html import escape
 from pathlib import Path
 from time import monotonic
 import altair as alt
-from security import configured_hash, identity, login, logout, require_admin, secret, verify
+from security import (AccountStoreError, account_settings, check_admin_login, current_account,
+                      identity, login, logout, require_admin, revoke_if_changed, secret, verify)
 from isp_packages import manage_packages, package_card, package_price, read_packages
 import streamlit as st
 import pandas as pd
@@ -415,7 +416,7 @@ groups = {
     "Billing & Pembayaran": ["📨 Invoice H-1", "💳 Pembayaran Masuk", "✅ Sudah Bayar", "📄 Invoice PDF"],
     "Keuangan": ["🎟️ Pemasukan Voucher", "💸 Pengeluaran", "📑 Laporan Bulanan", "📈 Export Excel"],
     "Notifikasi": ["🔔 Notification Center", "📣 WA Blast"],
-    "Pengaturan": ["Pengaturan Paket Internet", "Pengaturan Admin"],
+    "Pengaturan": ["Pengaturan Paket Internet", "Pengaturan Akun Admin"],
     "Sistem": ["⚙️ Status Sistem"],
 }
 
@@ -424,6 +425,7 @@ def session_watch():
     for role in ("admin", "portal"):
         if f"auth_{role}" in st.session_state and identity(role) is None:
             logout()
+    revoke_if_changed()
 
 
 if identity("admin") or identity("portal"):
@@ -438,7 +440,10 @@ if admin_user:
     group = st.sidebar.radio("Bagian", ["Publik", *groups], index=1)
     menu = st.sidebar.radio("Menu", public_menu[:2] if group == "Publik" else groups[group], key=f"menu_{group}")
 else:
-    menu = st.sidebar.radio("Menu Publik", public_menu)
+    if st.session_state.pop("admin_login_notice", False):
+        st.session_state["menu_public"] = "Login Admin"
+        st.sidebar.info("Sesi Admin sudah berakhir. Silakan login kembali.")
+    menu = st.sidebar.radio("Menu Publik", public_menu, key="menu_public")
 
 hero()
 if menu == "🌐 Halaman Depan":
@@ -449,11 +454,16 @@ if menu == "🌐 Portal Pelanggan":
     st.stop()
 if menu == "Login Admin":
     st.subheader("Login Admin")
-    digest = secret("ADMIN_PASSWORD_HASH")
-    if configured_hash(digest):
-        login("admin", lambda user, password: user == secret("ADMIN_USERNAME", "admin") and verify(password, digest))
+    try:
+        account = current_account()
+    except AccountStoreError:
+        st.error("Penyimpanan akun Admin sedang tidak dapat diakses.")
     else:
-        st.info("Login Admin belum dikonfigurasi.")
+        if account:
+            login("admin", lambda user, password: check_admin_login(account, user, password),
+                  revision=account.revision)
+        else:
+            st.info("Login Admin belum dikonfigurasi.")
     st.stop()
 
 require_admin()
@@ -461,10 +471,8 @@ if menu == "Pengaturan Paket Internet":
     st.subheader("Pengaturan Paket Internet")
     manage_packages(spreadsheet(), waktu_wib(), rupiah)
     st.stop()
-if menu == "Pengaturan Admin":
-    st.subheader("Pengaturan Admin")
-    st.write("Username dan password dikelola melalui Streamlit Secrets.")
-    st.code('ADMIN_USERNAME = "admin"\nADMIN_PASSWORD_HASH = "<hash bcrypt>"', language="toml")
+if menu == "Pengaturan Akun Admin":
+    account_settings()
     st.stop()
 
 # LOAD DATA
