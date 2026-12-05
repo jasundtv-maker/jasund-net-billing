@@ -353,8 +353,8 @@ def landing():
         cards = "".join(package_card(p, rupiah) for p in packages)
         st.markdown(f'<div class="isp-plans">{cards}</div>', unsafe_allow_html=True)
     else:
-        st.info("Daftar paket belum tersedia. Hubungi Admin untuk konsultasi pemasangan.")
-        tombol_link("Hubungi Admin", wa_link(ADMIN_WA, "Saya ingin bertanya tentang paket internet JASUND.NET."))
+        options["konsultasi"] = "Konsultasi paket dengan Admin"
+        st.caption("Tarif paket akan tampil setelah katalog diisi. Pendaftaran tetap bisa dilanjutkan melalui WhatsApp.")
     kiri, kanan = st.columns([1.06, 1], gap="small")
     with kiri, st.container(border=True, key="daftar-wifi"):
         st.subheader("📲 Daftar Pasang WiFi")
@@ -363,7 +363,7 @@ def landing():
             wa = st.text_input("Nomor WhatsApp", placeholder="Contoh: 0812-3456-7890")
             alamat = st.text_area("Alamat Lengkap", height=76, placeholder="Contoh: Jl. Raya No. 12, Cianjur")
             paket = st.selectbox("Pilih Paket", list(options), format_func=lambda key: options[key])
-            ok = st.form_submit_button("Lanjut ke WhatsApp Admin", disabled=not options, type="primary")
+            ok = st.form_submit_button("Lanjut ke WhatsApp Admin", type="primary")
         if ok:
             if not nama or not wa or not alamat: st.error("Nama, nomor WA, dan alamat wajib diisi.")
             else:

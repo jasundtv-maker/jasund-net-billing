@@ -9,7 +9,12 @@ from security import require_admin
 HEADERS = ["ID", "NAMA", "KECEPATAN", "HARGA", "DESKRIPSI", "FITUR", "WARNA", "IKON", "URUTAN", "AKTIF"]
 HISTORY = ["WAKTU", "ID", "NAMA", "HARGA_LAMA", "HARGA_BARU"]
 COLORS = ("emerald", "sapphire", "purple", "orange")
-ICONS = {"wifi": "◔", "speed": "↗", "custom": "✦", "network": "◇"}
+ICONS = {
+    "wifi": "M2 8a25 25 0 0 1 28 0M7 14a16 16 0 0 1 18 0m-13 6a7 7 0 0 1 8 0m-4 7v.1",
+    "speed": "M2 24a14 14 0 1 1 28 0M16 24l8-10M6 21h3m14 0h3M16 12v3",
+    "custom": "M2 9l14-7 14 7-14 7zm0 7 14 7 14-7M2 23l14 7 14-7",
+    "network": "M16 6v20M6 16h20M20 6a4 4 0 1 1-8 0 4 4 0 1 1 8 0zM9 16a4 4 0 1 1-8 0 4 4 0 1 1 8 0zM31 16a4 4 0 1 1-8 0 4 4 0 1 1 8 0zM20 26a4 4 0 1 1-8 0 4 4 0 1 1 8 0z",
+}
 
 
 def read_packages(book):
@@ -28,7 +33,7 @@ def package_price(package, rupiah):
 def package_card(package, rupiah):
     color = package["WARNA"] if package["WARNA"] in COLORS else "sapphire"
     icon = ICONS.get(package["IKON"], ICONS["wifi"])
-    return (f'<article class="isp-plan {color}"><span class="plan-icon" aria-hidden="true">{icon}</span>'
+    return (f'<article class="isp-plan {color}"><span class="plan-icon" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="{icon}"/></svg></span>'
             f'<strong>{escape(str(package["NAMA"]))}</strong><b>{escape(package_price(package, rupiah))}</b>'
             f'<div>{escape(str(package["KECEPATAN"]))} · {escape(str(package["DESKRIPSI"]))}</div>'
             f'<small>{escape(str(package["FITUR"]))}</small></article>')

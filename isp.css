@@ -39,7 +39,8 @@
 .isp-plan strong,.isp-plan b { display:block; }
 .isp-plan b { font-size:clamp(1.15rem,2.15vw,1.65rem);margin:.17rem 0;font-weight:700; }
 .isp-plan div,.isp-plan small { font-size:.81rem;color:#d0dce9; }
-.plan-icon { float:right;font-size:2.4rem;color:#d1e9fd80;line-height:1; }
+.plan-icon { float:right;width:3rem;color:#d1e9fda0;line-height:1; }
+.plan-icon svg { width:100%;height:auto; }
 .st-key-daftar-wifi,.st-key-cek-wifi { background:linear-gradient(145deg,#112c48,#0b2034);border:1px solid #3c6c90;border-radius:17px; }
 .st-key-daftar-wifi [data-testid="stVerticalBlock"],.st-key-cek-wifi [data-testid="stVerticalBlock"] { gap:.46rem; }
 .st-key-daftar-wifi h3,.st-key-cek-wifi h3 { padding:0;font-size:1.14rem; }
