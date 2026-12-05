@@ -1,3 +1,9 @@
+from html import escape
+from pathlib import Path
+from time import monotonic
+import altair as alt
+from security import configured_hash, identity, login, logout, require_admin, secret, verify
+from isp_packages import manage_packages, package_card, package_price, read_packages
 import streamlit as st
 import pandas as pd
 from datetime import datetime, timedelta
@@ -50,20 +56,24 @@ def koneksi_client():
     creds = Credentials.from_service_account_info(st.secrets["gcp_service_account"], scopes=scope)
     return gspread.authorize(creds)
 
+def open_book():
+    return koneksi_client().open_by_key(SHEET_ID)
+
+
 def spreadsheet():
+    require_admin()
     try:
-        return koneksi_client().open_by_key(SHEET_ID)
-    except Exception as e:
-        import streamlit as st
-        st.error(f"GAGAL MENGAKSES SPREADSHEET! Detail Error: {e}")
-        st.info("Pastikan email Service Account sudah di-Share ke Google Sheet sebagai Editor.")
+        return open_book()
+    except Exception:
+        st.error("Google Sheets tidak dapat diakses. Periksa konfigurasi layanan.")
         st.stop()
+
 
 def sheet_by_name(name, headers):
     sh = spreadsheet()
     try:
         ws = sh.worksheet(name)
-    except Exception:
+    except gspread.WorksheetNotFound:
         ws = sh.add_worksheet(title=name, rows=1000, cols=max(10, len(headers)))
         ws.update([headers])
     return ws
@@ -71,10 +81,13 @@ def sheet_by_name(name, headers):
 def main_sheet():
     return spreadsheet().sheet1
 
-@st.cache_data(ttl=60)
 def load_main():
-    ws = main_sheet()
-    df = pd.DataFrame(ws.get_all_records())
+    require_admin()
+    return normalize_main(main_sheet().get_all_records())
+
+
+def normalize_main(records):
+    df = pd.DataFrame(records)
     if df.empty: df = pd.DataFrame(columns=KOLOM)
     for c in KOLOM:
         if c not in df.columns: df[c] = ""
@@ -94,76 +107,10 @@ def load_main():
 
 def save_main(df):
     ws = main_sheet()
-    ws.clear()
-    ws.update([KOLOM] + df[KOLOM].astype(str).values.tolist())
-    st.cache_data.clear()
-
-@st.cache_data(ttl=60)
-def load_table(name, headers, money_col=None):
-    ws = sheet_by_name(name, headers)
-    values = ws.get_all_values()
-    header_index = None
-
-    for i, row in enumerate(values):
-        clean = [str(x).strip().upper() for x in row]
-        if all(h.upper() in clean for h in headers):
-            header_index = i
-            break
-
-    if header_index is None:
-        ws.clear()
-        ws.update([headers])
-        return pd.DataFrame(columns=headers)
-
-    header_row = [str(x).strip() for x in values[header_index]]
-    data_rows = values[header_index + 1:]
-    data_rows = [r for r in data_rows if any(str(x).strip() for x in r)]
-
-    if not data_rows:
-        df = pd.DataFrame(columns=headers)
-    else:
-        max_len = len(header_row)
-        fixed_rows = []
-        for r in data_rows:
-            r = r + [""] * (max_len - len(r))
-            fixed_rows.append(r[:max_len])
-        df = pd.DataFrame(fixed_rows, columns=header_row)
-
-    for c in headers:
-        if c not in df.columns:
-            df[c] = ""
-
-    if money_col:
-        df[money_col] = pd.to_numeric(df[money_col], errors="coerce").fillna(0).astype(int)
-
-    return df[headers]
-
-def save_table(name, headers, df):
-    ws = sheet_by_name(name, headers)
-    ws.clear()
-    ws.update([headers] + df[headers].astype(str).values.tolist())
-    st.cache_data.clear()
-
-def tambah_log(jenis, nama, no, status, ket):
-    try:
-        df = load_table("LOG_NOTIFIKASI", LOG_KOLOM)
-        row = pd.DataFrame([{"WAKTU":waktu_wib().strftime("%Y-%m-%d %H:%M:%S"),"JENIS":jenis,"NAMA":nama,"NO WA":no,"STATUS":status,"KETERANGAN":str(ket)[:400]}])
-        save_table("LOG_NOTIFIKASI", LOG_KOLOM, pd.concat([df,row], ignore_index=True))
-    except Exception as e:
-        print("log error", e)
-
-@st.cache_data(ttl=60)
-def load_log(): return load_table("LOG_NOTIFIKASI", LOG_KOLOM)
-
-@st.cache_data(ttl=60)
-def load_voucher(): return load_table("PEMASUKAN_VOUCHER", VOUCHER_KOLOM, "TOTAL SETOR")
-
-def save_voucher(df): save_table("PEMASUKAN_VOUCHER", VOUCHER_KOLOM, df)
-
-@st.cache_data(ttl=60)
-def load_pengeluaran(): return load_table("PENGELUARAN", PENGELUARAN_KOLOM, "JUMLAH")
-
-def save_pengeluaran(df): save_table("PENGELUARAN", PENGELUARAN_KOLOM, df)
+    values = [KOLOM] + df[KOLOM].astype(str).values.tolist()
+    old_rows = len(ws.get_all_values())
+    values.extend([[""] * len(KOLOM) for _ in range(old_rows - len(values))])
+    ws.update(values, range_name="A1", value_input_option="RAW")
 
 def load_table(name, headers, money_col=None):
     ws = sheet_by_name(name, headers)
@@ -180,8 +127,9 @@ def load_table(name, headers, money_col=None):
             break
 
     if header_index is None:
-        ws.clear()
-        ws.update([headers])
+        if any(any(str(value).strip() for value in row) for row in values):
+            st.error(f"Header worksheet {name} berbeda. Data perlu diperiksa.")
+            st.stop()
         return pd.DataFrame(columns=headers)
 
     header_row = [str(x).strip() for x in values[header_index]]
@@ -211,8 +159,10 @@ def load_table(name, headers, money_col=None):
 
 def save_table(name, headers, df):
     ws = sheet_by_name(name, headers)
-    ws.clear()
-    ws.update([headers] + df[headers].astype(str).values.tolist())
+    values = [headers] + df[headers].astype(str).values.tolist()
+    old_rows = len(ws.get_all_values())
+    values.extend([[""] * len(headers) for _ in range(old_rows - len(values))])
+    ws.update(values, range_name="A1", value_input_option="RAW")
 
 def tambah_log(jenis, nama, no, status, ket):
     try:
@@ -238,12 +188,14 @@ def wa_link(no, pesan):
     return "https://wa.me/" + rapikan_wa(no) + "?text=" + urllib.parse.quote(pesan)
 
 def tombol_link(label, link):
-    st.markdown(f'<a href="{link}" target="_blank" class="wa-button">{label}</a>', unsafe_allow_html=True)
+    st.markdown(f'<a href="{link}" target="_blank" rel="noopener noreferrer" class="wa-button">{label}</a>', unsafe_allow_html=True)
 
 def kirim_fonnte(target, pesan):
+    require_admin()
     return requests.post("https://api.fonnte.com/send", headers={"Authorization":FONNTE_TOKEN}, data={"target":target,"message":pesan,"countryCode":"62"}, timeout=30)
 
 def kirim_telegram(pesan):
+    require_admin()
     return requests.post(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage", data={"chat_id":TELEGRAM_CHAT_ID,"text":pesan}, timeout=30)
 
 def buat_invoice_no(row):
@@ -301,6 +253,9 @@ def clean_text(t):
     return str(t).encode("latin-1","replace").decode("latin-1")
 
 def buat_pdf(row):
+    portal_user = identity("portal")
+    if not identity("admin") and (not portal_user or rapikan_wa(portal_user) != rapikan_wa(row["NO WA"])):
+        st.stop()
     pdf = FPDF()
     pdf.add_page()
     pdf.set_auto_page_break(auto=True, margin=15)
@@ -333,25 +288,184 @@ def buat_pdf(row):
     return bytes(pdf.output(dest="S"))
 
 def export_excel_bytes(df):
+    require_admin()
     out = BytesIO()
     with pd.ExcelWriter(out, engine="openpyxl") as w: df.to_excel(w, index=False, sheet_name="Pelanggan")
     return out.getvalue()
 
-st.markdown("""
-<style>
-.stApp{background:radial-gradient(circle at top left,rgba(34,197,94,.28),transparent 32%),radial-gradient(circle at top right,rgba(168,85,247,.35),transparent 32%),linear-gradient(135deg,#020617 0%,#071426 45%,#022c22 100%);color:white}
-[data-testid="stSidebar"]{background:linear-gradient(180deg,#020617,#0f172a,#111827)}
-h1,h2,h3,h4,p,label{color:#f8fafc!important}
-.main-title{font-size:46px;font-weight:900;background:linear-gradient(90deg,#22c55e,#38bdf8,#a78bfa,#fb7185);-webkit-background-clip:text;-webkit-text-fill-color:transparent}
-.running{padding:14px 22px;border-radius:18px;background:linear-gradient(90deg,rgba(34,197,94,.25),rgba(56,189,248,.20),rgba(168,85,247,.20));border:1px solid rgba(255,255,255,.18);color:white;font-weight:700}
-.card{padding:24px;border-radius:24px;color:white;box-shadow:0 0 30px rgba(255,255,255,.25);min-height:135px}
-.green{background:linear-gradient(135deg,#16a34a,#22c55e)}.blue{background:linear-gradient(135deg,#0284c7,#38bdf8)}.purple{background:linear-gradient(135deg,#7c3aed,#c084fc)}.orange{background:linear-gradient(135deg,#ea580c,#facc15)}.red{background:linear-gradient(135deg,#dc2626,#fb7185)}.dark{background:linear-gradient(135deg,#334155,#0f172a)}.gold{background:linear-gradient(135deg,#f59e0b,#fde047)}
-.metric-label{font-size:15px;font-weight:700}.metric-value{font-size:32px;font-weight:900;margin-top:8px}
-.wa-button{display:inline-block;background:linear-gradient(135deg,#25D366,#128C7E);color:white!important;padding:12px 24px;border-radius:14px;text-decoration:none!important;font-weight:900;font-size:16px;box-shadow:0 0 22px rgba(37,211,102,.45);margin-top:8px;margin-bottom:18px}
-.stButton>button,.stDownloadButton>button,.stFormSubmitButton>button{background:linear-gradient(135deg,#22c55e,#06b6d4)!important;color:white!important;border:none!important;border-radius:14px!important;font-weight:900!important;padding:10px 22px!important;box-shadow:0 0 18px rgba(34,197,94,.35)!important}
-.clean-box{padding:18px;border-radius:18px;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.15);color:white}
-</style>
-""", unsafe_allow_html=True)
+st.markdown(f"<style>{Path(__file__).with_name('isp.css').read_text(encoding='utf-8')}</style>", unsafe_allow_html=True)
+
+WIFI_ICON = '<svg aria-hidden="true" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><path d="M3 11a20 20 0 0 1 26 0M8 16a13 13 0 0 1 16 0m-11 5a5 5 0 0 1 6 0"/><circle cx="16" cy="26" r="1" fill="currentColor"/></svg>'
+ROUTER = '<svg class="isp-router" aria-hidden="true" viewBox="0 0 220 95"><defs><linearGradient id="router" x2="0" y2="1"><stop stop-color="#297ec2"/><stop offset="1" stop-color="#11283d"/></linearGradient></defs><g fill="none" stroke="#42cfe9" stroke-width="3" stroke-linecap="round"><path d="m35 70-8-52m161 52 8-53M86 24a36 36 0 0 1 48 0M94 32a24 24 0 0 1 32 0m-24 8a12 12 0 0 1 16 0"/></g><path d="M27 66h166l18 13v10H9V79z" fill="url(#router)" stroke="#42cfe9"/><path d="M82 83h8m11 0h8m11 0h8m11 0h8" stroke="#80e9f4" stroke-width="3" stroke-linecap="round"/></svg>'
+
+
+def hero():
+    st.markdown(f'<header class="isp-hero"><div><h1>JASUND.NET <span>V15 Enterprise ISP</span></h1>'
+                f'<p>Internet Rumah &amp; Usaha</p></div>{ROUTER}</header>', unsafe_allow_html=True)
+    if identity("admin"):
+        next_day = tanggal_wib() + timedelta(days=1)
+        st.caption(f"Hari ini WIB {tanggal_wib()} · Target tagihan H-1 tanggal {next_day.day} · Google Sheets")
+    else:
+        st.caption(f"Layanan Online · {tanggal_wib()} WIB")
+
+
+def portal():
+    st.subheader("Portal Pelanggan")
+    accounts = secret("portal_password_hashes", {})
+    if not accounts:
+        st.info("Akses portal belum diaktifkan. Hubungi Admin untuk pendaftaran.")
+        return
+    customer = identity("portal")
+    if not customer:
+        login("portal", lambda user, password: verify(password, accounts.get(rapikan_wa(user), "")))
+        return
+    st.session_state.auth_portal["seen"] = monotonic()
+    if st.button("Keluar Portal"):
+        logout()
+    try:
+        records = open_book().sheet1.get_all_records()
+        matches = [row for row in records if rapikan_wa(row.get("NO WA", "")) == rapikan_wa(customer)]
+    except Exception:
+        st.error("Portal tidak dapat memuat data saat ini.")
+        return
+    if len(matches) != 1:
+        st.info("Akun belum dapat dipetakan. Hubungi Admin.")
+        return
+    row = normalize_main(matches).iloc[0]
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Nama", row["NAMA"])
+    c2.metric("Paket", row["PAKET"])
+    c3.metric("Tagihan", rupiah(row["HARGA"]))
+    st.write("Status", row["STATUS"])
+    st.download_button("Unduh Invoice", buat_pdf(row), "Invoice_JASUNDNET.pdf", "application/pdf")
+    tombol_link("Lapor Gangguan ke Admin", wa_link(ADMIN_WA, f"Saya {row['NAMA']} ingin melaporkan gangguan internet."))
+
+
+def landing():
+    st.markdown(f'<section class="isp-strip">{WIFI_ICON}<strong>Pasang WiFi JASUND.NET</strong>'
+                '<span>Internet Cepat · Stabil · Ping Rendah</span></section>', unsafe_allow_html=True)
+    try:
+        packages = [p for p in read_packages(open_book()) if str(p["AKTIF"]).lower() in {"true", "1", "ya"}]
+    except Exception:
+        packages = []
+    options = {p["ID"]: f'{p["NAMA"]} · {package_price(p, rupiah)}' for p in packages}
+    if packages:
+        cards = "".join(package_card(p, rupiah) for p in packages)
+        st.markdown(f'<div class="isp-plans">{cards}</div>', unsafe_allow_html=True)
+    else:
+        st.info("Daftar paket belum tersedia. Hubungi Admin untuk konsultasi pemasangan.")
+        tombol_link("Hubungi Admin", wa_link(ADMIN_WA, "Saya ingin bertanya tentang paket internet JASUND.NET."))
+    kiri, kanan = st.columns([1.06, 1], gap="small")
+    with kiri, st.container(border=True, key="daftar-wifi"):
+        st.subheader("📲 Daftar Pasang WiFi")
+        with st.form("daftar_pasang"):
+            nama = st.text_input("Nama", placeholder="Masukkan nama pelanggan")
+            wa = st.text_input("Nomor WhatsApp", placeholder="Contoh: 0812-3456-7890")
+            alamat = st.text_area("Alamat Lengkap", height=76, placeholder="Contoh: Jl. Raya No. 12, Cianjur")
+            paket = st.selectbox("Pilih Paket", list(options), format_func=lambda key: options[key])
+            ok = st.form_submit_button("Lanjut ke WhatsApp Admin", disabled=not options, type="primary")
+        if ok:
+            if not nama or not wa or not alamat: st.error("Nama, nomor WA, dan alamat wajib diisi.")
+            else:
+                pesan = f"""Assalamualaikum Admin JASUND.NET.
+
+Saya ingin memasang WiFi JASUND.NET.
+
+Nama : {nama}
+Nomor WA : {wa}
+Alamat : {alamat}
+
+Paket yang dipilih : {options[paket]}
+
+Mohon informasi biaya pemasangan dan jadwal survei.
+
+Terima kasih."""
+                tombol_link("📲 KIRIM KE WHATSAPP ADMIN", wa_link(ADMIN_WA, pesan))
+
+    with kanan, st.container(border=True, key="cek-wifi"):
+        st.subheader("📍 Cek Jangkauan Area")
+        with st.form("cek_area"):
+            n = st.text_input("Nama", key="n_area")
+            w = st.text_input("Nomor WhatsApp", key="w_area")
+            a = st.text_area("Alamat / Patokan / Link Google Maps", key="a_area", height=76, placeholder="Contoh: Dekat Indomaret atau link Maps")
+            cek = st.form_submit_button("Cek Jangkauan via WhatsApp", type="primary")
+        if cek:
+            if not n or not w or not a: st.error("Lengkapi data dulu.")
+            else:
+                pesan = f"""Assalamualaikum Admin JASUND.NET.
+
+Saya ingin cek jangkauan area untuk pemasangan WiFi.
+
+Nama : {n}
+Nomor WA : {w}
+Alamat / Lokasi : {a}
+
+Mohon dicek apakah lokasi saya sudah terjangkau jaringan JASUND.NET.
+
+Terima kasih."""
+                tombol_link("📍 KIRIM CEK AREA", wa_link(ADMIN_WA, pesan))
+    st.markdown('<section class="isp-reasons"><strong>Kenapa Memilih JASUND.NET?</strong><span>Internet Stabil</span>'
+                '<span>Respons Cepat</span><span>Paket Fleksibel</span></section>', unsafe_allow_html=True)
+
+
+public_menu = ["🌐 Halaman Depan", "🌐 Portal Pelanggan", "Login Admin"]
+groups = {
+    "Dashboard": ["🏠 Dashboard CEO"],
+    "Pelanggan": ["➕ Tambah Pelanggan", "👥 Data Pelanggan", "✏️ Edit / Hapus"],
+    "Billing & Pembayaran": ["📨 Invoice H-1", "💳 Pembayaran Masuk", "✅ Sudah Bayar", "📄 Invoice PDF"],
+    "Keuangan": ["🎟️ Pemasukan Voucher", "💸 Pengeluaran", "📑 Laporan Bulanan", "📈 Export Excel"],
+    "Notifikasi": ["🔔 Notification Center", "📣 WA Blast"],
+    "Pengaturan": ["Pengaturan Paket Internet", "Pengaturan Admin"],
+    "Sistem": ["⚙️ Status Sistem"],
+}
+
+@st.fragment(run_every="15s")
+def session_watch():
+    for role in ("admin", "portal"):
+        if f"auth_{role}" in st.session_state and identity(role) is None:
+            logout()
+
+
+if identity("admin") or identity("portal"):
+    session_watch()
+
+st.sidebar.markdown(f'<div class="isp-logo">{WIFI_ICON}<b>JASUND.NET</b><small>V15 Enterprise ISP</small></div>', unsafe_allow_html=True)
+admin_user = identity("admin")
+if admin_user:
+    st.session_state.auth_admin["seen"] = monotonic()
+    if st.sidebar.button("Logout", use_container_width=True):
+        logout()
+    group = st.sidebar.radio("Bagian", ["Publik", *groups], index=1)
+    menu = st.sidebar.radio("Menu", public_menu[:2] if group == "Publik" else groups[group], key=f"menu_{group}")
+else:
+    menu = st.sidebar.radio("Menu Publik", public_menu)
+
+hero()
+if menu == "🌐 Halaman Depan":
+    landing()
+    st.stop()
+if menu == "🌐 Portal Pelanggan":
+    portal()
+    st.stop()
+if menu == "Login Admin":
+    st.subheader("Login Admin")
+    digest = secret("ADMIN_PASSWORD_HASH")
+    if configured_hash(digest):
+        login("admin", lambda user, password: user == secret("ADMIN_USERNAME", "admin") and verify(password, digest))
+    else:
+        st.info("Login Admin belum dikonfigurasi.")
+    st.stop()
+
+require_admin()
+if menu == "Pengaturan Paket Internet":
+    st.subheader("Pengaturan Paket Internet")
+    manage_packages(spreadsheet(), waktu_wib(), rupiah)
+    st.stop()
+if menu == "Pengaturan Admin":
+    st.subheader("Pengaturan Admin")
+    st.write("Username dan password dikelola melalui Streamlit Secrets.")
+    st.code('ADMIN_USERNAME = "admin"\nADMIN_PASSWORD_HASH = "<hash bcrypt>"', language="toml")
+    st.stop()
 
 # LOAD DATA
 df = load_main()
@@ -381,136 +495,97 @@ omset_hari_ini = int(lunas_hari_ini_df["HARGA"].sum()) if len(lunas_hari_ini_df)
 notif_sukses = len(df_log[df_log["STATUS"].astype(str).str.upper().str.contains("SUKSES", na=False)]) if len(df_log) else 0
 notif_gagal = len(df_log[df_log["STATUS"].astype(str).str.upper().str.contains("GAGAL", na=False)]) if len(df_log) else 0
 
-st.sidebar.title("📡 JASUND.NET")
-st.sidebar.caption("V15 Enterprise ISP")
-menu = st.sidebar.radio("Menu", [
-    "🌐 Halaman Depan",
-    "🏠 Dashboard CEO",
-    "➕ Tambah Pelanggan",
-    "👥 Data Pelanggan",
-    "✏️ Edit / Hapus",
-    "📨 Invoice H-1",
-    "💳 Pembayaran Masuk",
-    "✅ Sudah Bayar",
-    "🎟️ Pemasukan Voucher",
-    "💸 Pengeluaran",
-    "📄 Invoice PDF",
-    "🔔 Notification Center",
-    "📣 WA Blast",
-    "📈 Export Excel",
-    "📑 Laporan Bulanan",
-    "🌐 Portal Pelanggan",
-    "⚙️ Status Sistem"
-])
-
-st.markdown('<div class="main-title">📡 JASUND.NET V15 ENTERPRISE ISP</div>', unsafe_allow_html=True)
-st.write("Landing Page • Daftar Pasang WiFi • Billing • Voucher • Pengeluaran • Laba Bersih • Auto Billing H-1")
-st.markdown(f'<div class="running">🚀 ONLINE | 📅 Hari ini WIB: <b>{hari_ini}</b> | 📨 Auto Billing H-1 tanggal: <b>{besok.day}</b> | ☁️ Database: <b>Google Sheets</b></div>', unsafe_allow_html=True)
-st.write("")
-
-if menu == "🌐 Halaman Depan":
-    st.markdown('<div class="main-title">🌐 PASANG WIFI JASUND.NET</div>', unsafe_allow_html=True)
-    st.markdown('<div class="clean-box"><h2>Internet Cepat • Stabil • Ping Rendah</h2><p>Mulai dari <b>Rp120.000/bulan</b>. Pilih paket lalu langsung chat admin.</p></div>', unsafe_allow_html=True)
-    st.write("")
-    p1,p2,p3 = st.columns(3)
-    with p1: st.markdown('<div class="card green"><div class="metric-label">🟢 Paket 5 Mbps</div><div class="metric-value">Rp120.000</div><p>YouTube HD • TikTok • Zoom • Browsing • Game Online Ping Rendah 🎮</p></div>', unsafe_allow_html=True)
-    with p2: st.markdown('<div class="card blue"><div class="metric-label">🔵 Paket 10 Mbps</div><div class="metric-value">Rp150.000</div><p>Streaming Full HD • CCTV • Meeting • Game Online Ping Sangat Stabil 🎮</p></div>', unsafe_allow_html=True)
-    with p3: st.markdown('<div class="card purple"><div class="metric-label">🟣 Paket Custom</div><div class="metric-value">Konsultasi</div><p>Kantor • Sekolah • Usaha • Warnet • CCTV • kebutuhan khusus.</p></div>', unsafe_allow_html=True)
-
-    st.subheader("📲 Daftar Pasang WiFi")
-    with st.form("daftar_pasang"):
-        nama = st.text_input("Nama")
-        wa = st.text_input("Nomor WhatsApp")
-        alamat = st.text_area("Alamat Lengkap")
-        paket = st.selectbox("Pilih Paket", ["5 Mbps - Rp120.000/bulan", "10 Mbps - Rp150.000/bulan", "Paket Custom"])
-        ok = st.form_submit_button("📲 LANJUT KE WHATSAPP ADMIN")
-    if ok:
-        if not nama or not wa or not alamat: st.error("Nama, nomor WA, dan alamat wajib diisi.")
-        else:
-            pesan = f"""Assalamualaikum Admin JASUND.NET.
-
-Saya ingin memasang WiFi JASUND.NET.
-
-Nama : {nama}
-Nomor WA : {wa}
-Alamat : {alamat}
-
-Paket yang dipilih : {paket}
-
-Mohon informasi biaya pemasangan dan jadwal survei.
-
-Terima kasih."""
-            tombol_link("📲 KIRIM KE WHATSAPP ADMIN", wa_link(ADMIN_WA, pesan))
-
-    st.subheader("📍 Cek Jangkauan Area")
-    with st.form("cek_area"):
-        n = st.text_input("Nama", key="n_area")
-        w = st.text_input("Nomor WhatsApp", key="w_area")
-        a = st.text_area("Alamat / Patokan / Link Google Maps", key="a_area")
-        cek = st.form_submit_button("📍 CEK JANGKAUAN VIA WHATSAPP")
-    if cek:
-        if not n or not w or not a: st.error("Lengkapi data dulu.")
-        else:
-            pesan = f"""Assalamualaikum Admin JASUND.NET.
-
-Saya ingin cek jangkauan area untuk pemasangan WiFi.
-
-Nama : {n}
-Nomor WA : {w}
-Alamat / Lokasi : {a}
-
-Mohon dicek apakah lokasi saya sudah terjangkau jaringan JASUND.NET.
-
-Terima kasih."""
-            tombol_link("📍 KIRIM CEK AREA", wa_link(ADMIN_WA, pesan))
-    st.subheader("Kenapa memilih JASUND.NET?")
-    k1,k2,k3 = st.columns(3)
-    k1.info("⚡ Ping rendah untuk game online")
-    k2.info("📶 Internet stabil untuk rumah dan UMKM")
-    k3.info("💬 Support admin ramah dan cepat")
-
-elif menu == "🏠 Dashboard CEO":
-    cards = [
-        ("👥 Total Pelanggan", total, "green"),("🟢 Aktif", aktif, "blue"),("⭐ VIP", vip, "gold"),("⛔ Suspend", suspend, "red"),
-        ("💵 Total Tagihan", rupiah(total_tagihan), "purple"),("🟢 Uang Masuk", rupiah(sudah_lunas), "green"),("🔴 Belum Masuk", rupiah(belum_masuk), "red"),("📊 Lunas", f"{persen_lunas}%", "blue"),
-        ("📨 H-1 Besok", h1, "orange"),("📅 Jatuh Tempo Hari Ini", hari_ini_jt, "purple"),("✅ Notif Sukses", notif_sukses, "green"),("❌ Notif Gagal", notif_gagal, "red"),
-        ("🏠 Pendapatan Rumahan", rupiah(sudah_lunas), "green"),("🎟️ Pendapatan Voucher", rupiah(pendapatan_voucher), "orange"),("💸 Pengeluaran", rupiah(total_pengeluaran), "red"),("💵 Laba Bersih", rupiah(laba_bersih), "blue")
+if menu == "🏠 Dashboard CEO":
+    st.subheader("Dashboard CEO")
+    groups_kpi = [
+        ("Pelanggan", [("Total Pelanggan", total), ("Aktif", aktif), ("VIP", vip), ("Suspend", suspend)]),
+        ("Tagihan", [("Total Tagihan", rupiah(total_tagihan)), ("Uang Masuk", rupiah(sudah_lunas)),
+                     ("Belum Masuk", rupiah(belum_masuk)), ("Persentase Lunas", f"{persen_lunas}%")]),
+        ("Operasional", [("H-1 Besok", h1), ("Jatuh Tempo Hari Ini", hari_ini_jt),
+                         ("Notifikasi Sukses", notif_sukses), ("Notifikasi Gagal", notif_gagal)]),
+        ("Keuangan", [("Pendapatan Rumahan", rupiah(sudah_lunas)), ("Pendapatan Voucher", rupiah(pendapatan_voucher)),
+                      ("Pengeluaran", rupiah(total_pengeluaran)), ("Laba Bersih", rupiah(laba_bersih))]),
     ]
-    for i in range(0, len(cards), 4):
-        cols = st.columns(4)
-        for col, (lab,val,war) in zip(cols, cards[i:i+4]):
-            with col: st.markdown(f'<div class="card {war}"><div class="metric-label">{lab}</div><div class="metric-value">{val}</div></div>', unsafe_allow_html=True)
-        st.write("")
-    st.subheader("🎉 Pelanggan Sudah Bayar Hari Ini")
-    if len(lunas_hari_ini_df)==0: st.info("Belum ada pelanggan yang bayar hari ini.")
-    else: st.dataframe(lunas_hari_ini_df[["NAMA","PAKET","HARGA","TANGGAL BAYAR","METODE BAYAR"]], use_container_width=True)
-    st.subheader("📨 Pelanggan Jatuh Tempo Besok")
-    calon = df[(df["JATUH TEMPO"]==besok.day)&(df["STATUS"]=="Belum Bayar")]
-    if len(calon)==0: st.success("Tidak ada pelanggan H-1 besok.")
-    else: st.dataframe(calon, use_container_width=True)
-    st.subheader("✅ Pelanggan Sudah Bayar / Lunas")
-    lunas_df = df[df["STATUS"]=="Lunas"]
-    if len(lunas_df)==0: st.info("Belum ada pelanggan lunas.")
-    else: st.dataframe(lunas_df[["NAMA","NO WA","PAKET","HARGA","TANGGAL BAYAR","METODE BAYAR","CATATAN"]], use_container_width=True)
-    c1,c2=st.columns(2)
-    with c1:
-        st.subheader("📶 Sebaran Paket")
-        if total: st.bar_chart(df["PAKET"].value_counts())
-    with c2:
-        st.subheader("💰 Status Pembayaran")
-        if total: st.bar_chart(df["STATUS"].value_counts())
+    categories = []
+    important = {"Total Pelanggan", "Uang Masuk", "Belum Masuk", "Laba Bersih"}
+    for title, indicators in groups_kpi:
+        entries = "".join(f'<div class="{"kpi-primary" if label in important else "kpi-secondary"}">'
+                          f'<dt>{label}</dt><dd>{value}</dd></div>' for label, value in indicators)
+        categories.append(f'<article><h3>{title}</h3><dl>{entries}</dl></article>')
+    st.markdown(f'<section class="isp-kpi">{"".join(categories)}</section>', unsafe_allow_html=True)
+
+    graphs, activity = st.tabs(["Grafik", "Aktivitas Pelanggan"])
+    with graphs:
+        def donut(series, label):
+            data = series.value_counts().rename_axis(label).reset_index(name="Jumlah")
+            color = alt.Scale(range=["#42cfe9", "#7946c8", "#159b68", "#f59e0b", "#ef4444"])
+            return alt.Chart(data).mark_arc(innerRadius=43).encode(
+                theta="Jumlah:Q", color=alt.Color(f"{label}:N", scale=color),
+                tooltip=[alt.Tooltip(f"{label}:N"), alt.Tooltip("Jumlah:Q")],
+            ).properties(height=150)
+
+        g1, g2, g3 = st.columns(3)
+        g1.markdown("**Sebaran Paket Internet**")
+        g2.markdown("**Status Pembayaran**")
+        if total:
+            g1.altair_chart(donut(df["PAKET"], "Paket"), use_container_width=True)
+            g2.altair_chart(donut(df["STATUS"], "Status"), use_container_width=True)
+        else:
+            g1.caption("Belum ada pelanggan.")
+            g2.caption("Belum ada pembayaran.")
+        g3.markdown("**Pendapatan dan Pengeluaran**")
+        finance = pd.DataFrame({"Kategori": ["Rumahan", "Voucher", "Pengeluaran"],
+                                "Nominal": [sudah_lunas, pendapatan_voucher, total_pengeluaran]})
+        finance["Rupiah"] = finance["Nominal"].map(rupiah)
+        chart = alt.Chart(finance).mark_bar(cornerRadiusEnd=4).encode(
+            x="Nominal:Q", y=alt.Y("Kategori:N", title=None),
+            color=alt.Color("Kategori:N", scale=alt.Scale(range=["#ef7e85", "#42cfe9", "#9277e4"]), legend=None),
+            tooltip=["Kategori:N", "Rupiah:N"],
+        ).properties(height=150)
+        g3.altair_chart(chart, use_container_width=True)
+    with activity:
+        sets = {
+            "Bayar Hari Ini": lunas_hari_ini_df,
+            "Jatuh Tempo Besok": df[df["JATUH TEMPO"].eq(besok.day) & df["STATUS"].eq("Belum Bayar")],
+            "Sudah Lunas": df[df["STATUS"].eq("Lunas")],
+            "Belum Bayar": df[df["STATUS"].ne("Lunas")],
+            "Notifikasi": df_log,
+        }
+        pilih = st.radio("Aktivitas", list(sets), horizontal=True)
+        kolom = ["WAKTU", "JENIS", "NAMA", "STATUS"] if pilih == "Notifikasi" else [
+            "NAMA", "PAKET", "HARGA", "JATUH TEMPO", "TANGGAL BAYAR", "STATUS"]
+        rows = sets[pilih][kolom].copy()
+        if "HARGA" in rows:
+            rows["HARGA"] = rows["HARGA"].map(rupiah)
+        q = st.text_input("Cari nama", key=f"activity_search_{pilih}")
+        if q:
+            rows = rows[rows["NAMA"].astype(str).str.contains(q, case=False, regex=False)]
+        status = st.selectbox("Filter status", ["Semua", *sorted(rows["STATUS"].astype(str).unique())], key=f"activity_status_{pilih}")
+        if status != "Semua":
+            rows = rows[rows["STATUS"].eq(status)]
+        page = st.number_input("Halaman", min_value=1, max_value=max(1, (len(rows) + 7) // 8), key=f"page_{pilih}_{len(rows)}")
+        st.dataframe(rows.iloc[(page - 1) * 8:page * 8], height=320, hide_index=True, use_container_width=True)
+        if st.button("Lihat Semua"):
+            st.session_state["activity_all"] = pilih
+        if st.session_state.get("activity_all") == pilih:
+            st.dataframe(rows, hide_index=True, use_container_width=True)
 
 elif menu == "➕ Tambah Pelanggan":
     st.subheader("➕ Tambah Pelanggan Baru")
-    with st.form("tambah"):
+    available = {p["ID"]: p for p in read_packages(spreadsheet())
+                 if str(p["AKTIF"]).lower() in {"true", "1", "ya"}}
+    selected = st.selectbox("Paket Katalog", list(available), index=None,
+                            format_func=lambda key: available[key]["NAMA"], placeholder="Pilih paket atau isi manual")
+    plan = available.get(selected, {})
+    with st.form(f"tambah_{selected}"):
         nama=st.text_input("Nama Pelanggan"); wa=st.text_input("Nomor WhatsApp"); alamat=st.text_area("Alamat")
-        paket=st.selectbox("Paket", ["5 Mbps","10 Mbps","Custom"])
-        harga=st.number_input("Harga Bulanan", min_value=0, value=120000, step=10000)
+        paket=st.text_input("Nama Paket", value=str(plan.get("NAMA", "")))
+        harga=st.number_input("Harga Bulanan", min_value=0, value=int(plan.get("HARGA") or 0), step=10000)
         jt=st.number_input("Tanggal Jatuh Tempo", min_value=1, max_value=31, step=1)
         cat=st.text_area("Catatan")
         simpan=st.form_submit_button("💾 SIMPAN PELANGGAN")
     if simpan:
-        if not nama or not wa or harga<=0: st.error("Nama, WA, dan harga wajib diisi.")
+        if not nama or not wa or not paket or harga<=0: st.error("Nama, WA, paket, dan harga wajib diisi.")
         else:
             baru = pd.DataFrame([{"NAMA":nama,"NO WA":rapikan_wa(wa),"ALAMAT":alamat,"PAKET":paket,"HARGA":int(harga),"JATUH TEMPO":int(jt),"STATUS":"Belum Bayar","TANGGAL BAYAR":"","STATUS AKUN":"Aktif","NO INVOICE":"","PERIODE":bulan_tahun(),"METODE BAYAR":"","CATATAN":cat}])
             save_main(pd.concat([df,baru], ignore_index=True))
@@ -532,7 +607,7 @@ elif menu == "✏️ Edit / Hapus":
         idx=df[df["NAMA"].astype(str)==pilih].index[0]
         nama=st.text_input("Nama", value=str(df.loc[idx,"NAMA"])); wa=st.text_input("WA", value=str(df.loc[idx,"NO WA"]))
         alamat=st.text_area("Alamat", value=str(df.loc[idx,"ALAMAT"]))
-        paket=st.selectbox("Paket", ["5 Mbps","10 Mbps","Custom"], index=0)
+        paket=st.text_input("Paket", value=str(df.loc[idx,"PAKET"]))
         harga=st.number_input("Harga", min_value=0, value=int(df.loc[idx,"HARGA"]), step=10000)
         jt=st.number_input("Jatuh Tempo", min_value=1,max_value=31,value=int(df.loc[idx,"JATUH TEMPO"]))
         status=st.selectbox("Status Bayar", ["Belum Bayar","Menunggu Verifikasi","Lunas"], index=["Belum Bayar","Menunggu Verifikasi","Lunas"].index(str(df.loc[idx,"STATUS"])) if str(df.loc[idx,"STATUS"]) in ["Belum Bayar","Menunggu Verifikasi","Lunas"] else 0)
@@ -663,18 +738,6 @@ elif menu == "📑 Laporan Bulanan":
     st.write("Total Pendapatan:", rupiah(total_pendapatan))
     st.write("Pengeluaran:", rupiah(total_pengeluaran))
     st.write("Laba Bersih:", rupiah(laba_bersih))
-
-elif menu == "🌐 Portal Pelanggan":
-    st.subheader("🌐 Portal Pelanggan")
-    no=st.text_input("Masukkan nomor WA pelanggan")
-    if no:
-        hasil=df[df["NO WA"].astype(str).apply(rapikan_wa)==rapikan_wa(no)]
-        if len(hasil)==0: st.error("Data tidak ditemukan.")
-        else:
-            r=hasil.iloc[0]
-            c1,c2,c3=st.columns(3); c1.metric("Nama", r["NAMA"]); c2.metric("Paket", r["PAKET"]); c3.metric("Tagihan", rupiah(r["HARGA"]))
-            st.write("Status:", r["STATUS"]); st.download_button("Download Invoice", buat_pdf(r), f"Invoice_{r['NAMA']}.pdf", "application/pdf")
-            tombol_link("💬 Lapor Gangguan ke Admin", wa_link(ADMIN_WA, f"Assalamualaikum Admin JASUND.NET.\nSaya {r['NAMA']} ingin melaporkan gangguan internet.\nAlamat: {r['ALAMAT']}"))
 
 elif menu == "⚙️ Status Sistem":
     st.subheader("⚙️ Status Sistem")
